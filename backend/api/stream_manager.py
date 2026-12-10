@@ -2,18 +2,22 @@
 
 import json
 import os
+import threading
 import time
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Set, Union
 
 import yaml
 
+from backend.api.camera_worker import CameraWorker, probe_usb_cameras
 from backend.api.schemas import (
     AlertEventSchema,
     DecisionSchema,
     MetricsSummaryResponse,
     PhysicsSchema,
     SpatialDetectionSchema,
+    StreamInfoSchema,
     TemporalScoresSchema,
     WindowInferenceRequest,
     WindowInferenceResponse,
@@ -24,7 +28,6 @@ from model.eval.metrics import compute_fah_poisson_ci, compute_false_alarm_rate_
 
 
 def _load_yaml_config(config_path: Path) -> Dict[str, Any]:
-    """Load YAML configuration into a dictionary, returning {} if missing."""
     if not config_path.exists():
         return {}
     with config_path.open("r", encoding="utf-8") as handle:
@@ -33,7 +36,6 @@ def _load_yaml_config(config_path: Path) -> Dict[str, Any]:
 
 
 def _cuda_available() -> bool:
-    """Return True if PyTorch is installed and a CUDA GPU is accessible."""
     try:
         import torch
 
@@ -49,29 +51,176 @@ class StreamManager:
         self.config_path = config_path
         self.config = _load_yaml_config(config_path)
         self.gate_cfg = self.config.get("decision_gate", {})
+        self.data_cfg = self.config.get("data", {})
+        self.spatial_cfg = self.config.get("spatial_detector", {})
+        self.alarm_cfg = self.config.get("alarm", {})
         self.paths_cfg = self.config.get("paths", {})
         self.gates: Dict[str, PersistenceGate] = {}
+        self.workers: Dict[str, CameraWorker] = {}
         self.alerts: List[AlertEventSchema] = []
+        self._alerts_lock = threading.Lock()
+        self._workers_lock = threading.Lock()
         self.cuda: bool = _cuda_available()
+        self.yolo_model: Any = self._load_yolo_model()
         self.mode: Literal["mock", "live"] = self._resolve_mode()
+        self.alarm_duration_sec: int = self._resolve_alarm_duration()
+        self.webhook_url: Optional[str] = (
+            os.getenv("ALERT_WEBHOOK_URL", "").strip()
+            or self.alarm_cfg.get("webhook_url")
+        )
+
+    def _load_yolo_model(self) -> Any:
+        """Load trained YOLO11s weights if available on disk."""
+        output_dir = Path(self.paths_cfg.get("output_dir", "outputs"))
+        yolo_ckpt = output_dir / "weights" / "yolo11s_fire_smoke.pt"
+        if not yolo_ckpt.exists():
+            return None
+        try:
+            from ultralytics import YOLO
+
+            return YOLO(str(yolo_ckpt))
+        except Exception:
+            return None
+
+    def _resolve_alarm_duration(self) -> int:
+        """Return active alarm duration in seconds (default 120s, prototype 5s)."""
+        default_sec = int(self.alarm_cfg.get("default_duration_sec", 120))
+        proto_sec = int(self.alarm_cfg.get("prototype_duration_sec", 5))
+        use_proto = bool(self.alarm_cfg.get("use_prototype_duration", False))
+        return proto_sec if use_proto else default_sec
+
+    def _dispatch_alarm_webhook(self, alert: AlertEventSchema) -> None:
+        """Send a non-blocking HTTP POST notification when an alarm webhook is configured."""
+        if not self.webhook_url:
+            return
+
+        def _send() -> None:
+            try:
+                body = (
+                    f"ALERT [{alert.stream_id}] {alert.state.value.upper()} "
+                    f"(conf={alert.confidence:.2f}, duration={alert.alarm_duration_sec}s)"
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    self.webhook_url,
+                    data=body,
+                    headers={"Title": "CCTV Fire/Smoke Alert", "Priority": "urgent"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=3)
+            except Exception:
+                # Never interrupt real-time inference if webhook delivery fails.
+                pass
+
+        threading.Thread(target=_send, daemon=True).start()
 
     def _resolve_mode(self) -> Literal["mock", "live"]:
-        """Determine whether to run in 'mock' mode or 'live' checkpoint mode."""
-        # Explicit MOCK_MODE env var always takes precedence for testing/UI dev.
         env_mock = os.getenv("MOCK_MODE", "").strip().lower()
         if env_mock in ("1", "true", "yes"):
             return "mock"
-        output_dir = Path(self.paths_cfg.get("output_dir", "outputs"))
-        yolo_ckpt = output_dir / "weights" / "yolo11s_fire_smoke.pt"
-        lstm_ckpt = output_dir / "weights" / "convlstm_64ch.pt"
-        if yolo_ckpt.exists() and lstm_ckpt.exists():
+        if self.yolo_model is not None:
             return "live"
         return "mock"
 
+    def _record_alert(self, alert_event: AlertEventSchema) -> None:
+        """Append an alert event thread-safely and dispatch webhook notification."""
+        with self._alerts_lock:
+            self.alerts.append(alert_event)
+        self._dispatch_alarm_webhook(alert_event)
+
+    def _next_stream_id(self) -> str:
+        """Allocate the lowest unused CAM-XX identifier dynamically."""
+        idx = 1
+        while f"CAM-{idx:02d}" in self.workers:
+            idx += 1
+        return f"CAM-{idx:02d}"
+
+    def _prune_dead_workers(self) -> None:
+        """Remove workers whose camera source disconnected or stopped."""
+        dead = [sid for sid, w in self.workers.items() if not w.is_alive]
+        for sid in dead:
+            worker = self.workers.pop(sid)
+            worker.stop()
+
+    def connect_stream(
+        self, source: str, name: Optional[str] = None
+    ) -> Optional[StreamInfoSchema]:
+        """Connect a USB index, RTSP URL, HTTP stream, or file as a dynamic camera."""
+        parsed_source: Union[int, str] = (
+            int(source) if source.strip().isdigit() else source.strip()
+        )
+        with self._workers_lock:
+            self._prune_dead_workers()
+            for existing in self.workers.values():
+                if existing.source_str == str(parsed_source):
+                    return existing.get_info()
+
+            stream_id = self._next_stream_id()
+            cam_name = name or (
+                f"USB Camera {parsed_source}"
+                if isinstance(parsed_source, int)
+                else f"Network Stream ({stream_id})"
+            )
+            gate = self._get_or_create_gate(stream_id)
+            gate.reset()
+            worker = CameraWorker(
+                stream_id=stream_id,
+                name=cam_name,
+                source=parsed_source,
+                gate=gate,
+                model=self.yolo_model,
+                sample_fps=float(self.data_cfg.get("sample_fps", 2.0)),
+                conf_threshold=float(self.spatial_cfg.get("conf_threshold", 0.35)),
+                alarm_duration_sec=self.alarm_duration_sec,
+                on_alert=self._record_alert,
+            )
+            if not worker.start():
+                return None
+            self.workers[stream_id] = worker
+            return worker.get_info()
+
+    def disconnect_stream(self, stream_id: str) -> bool:
+        """Stop and remove an active camera stream by stream_id."""
+        with self._workers_lock:
+            worker = self.workers.pop(stream_id, None)
+        if worker is None:
+            return False
+        worker.stop()
+        return True
+
+    def scan_and_sync_usb_cameras(self) -> List[StreamInfoSchema]:
+        """Probe USB cameras, attach newly connected ones, and prune disconnected ones."""
+        with self._workers_lock:
+            self._prune_dead_workers()
+            active_usb: Set[int] = {
+                w.source for w in self.workers.values() if isinstance(w.source, int)
+            }
+        new_indices = probe_usb_cameras(active_indices=active_usb)
+        for idx in new_indices:
+            self.connect_stream(str(idx))
+        return self.list_streams()
+
+    def list_streams(self) -> List[StreamInfoSchema]:
+        """Return metadata for all currently connected and active camera streams."""
+        with self._workers_lock:
+            self._prune_dead_workers()
+            return [w.get_info() for w in self.workers.values()]
+
+    def get_stream_frame(self, stream_id: str) -> Optional[bytes]:
+        """Return latest annotated JPEG bytes for an active stream_id."""
+        with self._workers_lock:
+            worker = self.workers.get(stream_id)
+        return worker.get_latest_jpeg() if worker is not None else None
+
+    def shutdown(self) -> None:
+        """Stop all active camera worker threads cleanly on app shutdown."""
+        with self._workers_lock:
+            workers = list(self.workers.values())
+            self.workers.clear()
+        for worker in workers:
+            worker.stop()
+
     def _get_or_create_gate(self, stream_id: str) -> PersistenceGate:
-        """Fetch an existing PersistenceGate for stream_id or initialize a new one."""
         if stream_id not in self.gates:
-            # Isolate temporal window history per camera stream so streams never mix.
             self.gates[stream_id] = PersistenceGate(
                 fire_threshold=float(self.gate_cfg.get("fire_threshold", 0.55)),
                 smoke_threshold=float(self.gate_cfg.get("smoke_threshold", 0.50)),
@@ -128,7 +277,6 @@ class StreamManager:
             is_consistent=req.physics_consistent,
         )
 
-        # Feed per-frame/window scores through the deterministic N-of-M PersistenceGate.
         decision = gate.update(
             FrameEvidence(
                 frame_index=req.frame_index,
@@ -139,19 +287,19 @@ class StreamManager:
             )
         )
 
-        # Persist confirmed FIRE/SMOKE alerts so GET /api/v1/alerts can serve the timeline.
         if decision.alert_active:
-            self.alerts.append(
-                AlertEventSchema(
-                    stream_id=req.stream_id,
-                    frame_index=decision.frame_index,
-                    timestamp_sec=req.timestamp_sec,
-                    state=decision.state,
-                    active_class=decision.active_class,
-                    confidence=decision.confidence,
-                    reason=decision.reason,
-                )
+            alert_event = AlertEventSchema(
+                stream_id=req.stream_id,
+                frame_index=decision.frame_index,
+                timestamp_sec=req.timestamp_sec,
+                state=decision.state,
+                active_class=decision.active_class,
+                confidence=decision.confidence,
+                alarm_duration_sec=self.alarm_duration_sec,
+                reason=decision.reason,
             )
+            self.alerts.append(alert_event)
+            self._dispatch_alarm_webhook(alert_event)
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return WindowInferenceResponse(
@@ -176,6 +324,7 @@ class StreamManager:
                 window_hits=decision.window_hits,
                 window_size=gate.n_of_m_window,
                 cooldown_remaining=decision.cooldown_remaining,
+                alarm_duration_sec=self.alarm_duration_sec,
                 reason=decision.reason,
             ),
         )

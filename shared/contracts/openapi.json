@@ -28,6 +28,184 @@
         }
       }
     },
+    "/api/v1/streams": {
+      "get": {
+        "tags": [
+          "streams"
+        ],
+        "summary": "List Streams",
+        "description": "List only currently connected and active camera streams.",
+        "operationId": "list_streams_api_v1_streams_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/StreamInfoSchema"
+                  },
+                  "type": "array",
+                  "title": "Response List Streams Api V1 Streams Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/streams/scan": {
+      "post": {
+        "tags": [
+          "streams"
+        ],
+        "summary": "Scan Streams",
+        "description": "Probe connected USB/UVC cameras and return updated active stream list.",
+        "operationId": "scan_streams_api_v1_streams_scan_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScanCamerasResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/streams/connect": {
+      "post": {
+        "tags": [
+          "streams"
+        ],
+        "summary": "Connect Stream",
+        "description": "Connect a USB index, RTSP URL, HTTP phone stream, or local video file.",
+        "operationId": "connect_stream_api_v1_streams_connect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectStreamRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamInfoSchema"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/streams/{stream_id}": {
+      "delete": {
+        "tags": [
+          "streams"
+        ],
+        "summary": "Disconnect Stream",
+        "description": "Disconnect and remove an active camera stream.",
+        "operationId": "disconnect_stream_api_v1_streams__stream_id__delete",
+        "parameters": [
+          {
+            "name": "stream_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Stream Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Disconnect Stream Api V1 Streams  Stream Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/streams/{stream_id}/video": {
+      "get": {
+        "tags": [
+          "streams"
+        ],
+        "summary": "Stream Video Mjpeg",
+        "description": "Serve live annotated MJPEG video frames for a connected stream.",
+        "operationId": "stream_video_mjpeg_api_v1_streams__stream_id__video_get",
+        "parameters": [
+          {
+            "name": "stream_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Stream Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/infer/window": {
       "post": {
         "tags": [
@@ -242,6 +420,11 @@
             "minimum": 0.0,
             "title": "Confidence"
           },
+          "alarm_duration_sec": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Alarm Duration Sec"
+          },
           "reason": {
             "type": "string",
             "title": "Reason"
@@ -255,6 +438,7 @@
           "state",
           "active_class",
           "confidence",
+          "alarm_duration_sec",
           "reason"
         ],
         "title": "AlertEventSchema",
@@ -270,6 +454,34 @@
         ],
         "title": "AlertState",
         "description": "4-value operational state enum (3 active in Phase 1, UNCERTAIN reserved)."
+      },
+      "ConnectStreamRequest": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Source"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "title": "ConnectStreamRequest",
+        "description": "Request payload to connect a USB index, RTSP URL, HTTP stream, or video file."
       },
       "DecisionSchema": {
         "properties": {
@@ -312,6 +524,11 @@
             "minimum": 0.0,
             "title": "Cooldown Remaining"
           },
+          "alarm_duration_sec": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Alarm Duration Sec"
+          },
           "reason": {
             "type": "string",
             "title": "Reason"
@@ -325,6 +542,7 @@
           "window_hits",
           "window_size",
           "cooldown_remaining",
+          "alarm_duration_sec",
           "reason"
         ],
         "title": "DecisionSchema",
@@ -519,6 +737,29 @@
         "title": "ResetStreamResponse",
         "description": "Confirmation of stream PersistenceGate reset."
       },
+      "ScanCamerasResponse": {
+        "properties": {
+          "connected_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Connected Count"
+          },
+          "streams": {
+            "items": {
+              "$ref": "#/components/schemas/StreamInfoSchema"
+            },
+            "type": "array",
+            "title": "Streams"
+          }
+        },
+        "type": "object",
+        "required": [
+          "connected_count",
+          "streams"
+        ],
+        "title": "ScanCamerasResponse",
+        "description": "Result of probing connected USB/IP cameras."
+      },
       "SpatialDetectionSchema": {
         "properties": {
           "class_id": {
@@ -570,6 +811,121 @@
         ],
         "title": "SpatialDetectionSchema",
         "description": "Single-frame bounding-box detection produced by YOLO11s."
+      },
+      "StreamInfoSchema": {
+        "properties": {
+          "stream_id": {
+            "type": "string",
+            "title": "Stream Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "source_type": {
+            "type": "string",
+            "enum": [
+              "usb",
+              "ip"
+            ],
+            "title": "Source Type"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "LIVE",
+              "OFFLINE"
+            ],
+            "title": "Status"
+          },
+          "state": {
+            "$ref": "#/components/schemas/AlertState"
+          },
+          "alert_active": {
+            "type": "boolean",
+            "title": "Alert Active"
+          },
+          "active_class": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Class"
+          },
+          "confidence": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Confidence",
+            "default": 0.0
+          },
+          "window_hits": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Window Hits",
+            "default": 0
+          },
+          "window_size": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Window Size",
+            "default": 5
+          },
+          "alarm_duration_sec": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Alarm Duration Sec",
+            "default": 5
+          },
+          "fps": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Fps",
+            "default": 2.0
+          },
+          "inference_latency_ms": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Inference Latency Ms",
+            "default": 0.0
+          },
+          "last_event": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Event"
+          },
+          "video_url": {
+            "type": "string",
+            "title": "Video Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "stream_id",
+          "name",
+          "source",
+          "source_type",
+          "status",
+          "state",
+          "alert_active",
+          "video_url"
+        ],
+        "title": "StreamInfoSchema",
+        "description": "Live metadata and current gate state for an actively connected camera."
       },
       "TemporalScoresSchema": {
         "properties": {

@@ -1,5 +1,6 @@
 """Unit and integration tests for the FastAPI backend."""
 
+import os
 import unittest
 
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ class TestBackendAPI(unittest.TestCase):
     """Tests for REST endpoints, WebSocket streaming, and stream isolation."""
 
     def setUp(self) -> None:
+        os.environ["DISABLE_CAMERA_PROBE"] = "1"
         self.app = create_app()
         self.client_ctx = TestClient(self.app)
         self.client = self.client_ctx.__enter__()
@@ -62,6 +64,7 @@ class TestBackendAPI(unittest.TestCase):
         d3 = r3.json()
         self.assertEqual(d3["decision"]["state"], "smoke")
         self.assertTrue(d3["decision"]["alert_active"])
+        self.assertEqual(d3["decision"]["alarm_duration_sec"], 5)
         self.assertEqual(d3["spatial_detections"][0]["class_name"], "smoke")
         self.assertIsNone(d3["temporal_scores"]["sigma"])
 
@@ -116,6 +119,22 @@ class TestBackendAPI(unittest.TestCase):
             ws.send_json({"fire_score": 2.0})
             err = ws.receive_json()
             self.assertEqual(err["error"], "validation_error")
+
+
+    def test_dynamic_streams_list_and_invalid_connect(self) -> None:
+        streams = self.client.get("/api/v1/streams")
+        self.assertEqual(streams.status_code, 200)
+        self.assertEqual(streams.json(), [])
+
+        scan = self.client.post("/api/v1/streams/scan")
+        self.assertEqual(scan.status_code, 200)
+        self.assertEqual(scan.json()["connected_count"], 0)
+
+        bad_src = self.client.post(
+            "/api/v1/streams/connect",
+            json={"source": "nonexistent_video_file_12345.mp4"},
+        )
+        self.assertEqual(bad_src.status_code, 400)
 
 
 if __name__ == "__main__":

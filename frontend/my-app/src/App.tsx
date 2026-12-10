@@ -1,30 +1,36 @@
-﻿import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
+const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || 'http://127.0.0.1:8000'
+
 type AlertState = 'NO_EVENT' | 'SMOKE' | 'FIRE' | 'UNCERTAIN'
-type FeedStatus = 'LIVE' | 'REVIEW' | 'OFFLINE'
+type FeedStatus = 'LIVE' | 'OFFLINE'
 
 interface Camera {
   id: string
   name: string
-  location: string
+  source: string
+  sourceType: 'usb' | 'ip'
   status: FeedStatus
   state: AlertState
+  alertActive: boolean
   confidence: number
   windowHits: number
   windowSize: number
+  alarmDurationSec: number
   lastEvent: string
   fps: number
   latencyMs: number
+  videoUrl: string
 }
 
 interface AlertEvent {
   id: string
   time: string
   camera: string
-  location: string
   state: Exclude<AlertState, 'NO_EVENT'>
   confidence: number
+  alarmDurationSec: number
   message: string
   acknowledged: boolean
 }
@@ -36,47 +42,82 @@ interface Metric {
   tone?: 'good' | 'warn' | 'neutral'
 }
 
-const CAMERAS: Camera[] = [
-  { id: 'CAM-01', name: 'North Gate', location: 'Perimeter / Gate A', status: 'LIVE', state: 'SMOKE', confidence: 0.86, windowHits: 4, windowSize: 5, lastEvent: '14:32:18', fps: 2.0, latencyMs: 62 },
-  { id: 'CAM-02', name: 'Warehouse Aisle 3', location: 'Building B / Interior', status: 'LIVE', state: 'NO_EVENT', confidence: 0.08, windowHits: 0, windowSize: 5, lastEvent: '—', fps: 2.0, latencyMs: 58 },
-  { id: 'CAM-03', name: 'Loading Dock', location: 'Logistics Bay', status: 'LIVE', state: 'NO_EVENT', confidence: 0.11, windowHits: 0, windowSize: 5, lastEvent: '13:58:04', fps: 2.0, latencyMs: 71 },
-  { id: 'CAM-04', name: 'Server Room', location: 'Building A / L2', status: 'REVIEW', state: 'UNCERTAIN', confidence: 0.47, windowHits: 2, windowSize: 5, lastEvent: '14:21:52', fps: 2.0, latencyMs: 64 },
-  { id: 'CAM-05', name: 'Fuel Storage', location: 'Yard / Restricted', status: 'LIVE', state: 'FIRE', confidence: 0.93, windowHits: 5, windowSize: 5, lastEvent: '14:33:05', fps: 2.0, latencyMs: 67 },
-  { id: 'CAM-06', name: 'Parking Structure', location: 'South Lot / P2', status: 'OFFLINE', state: 'NO_EVENT', confidence: 0, windowHits: 0, windowSize: 5, lastEvent: '12:10:33', fps: 0, latencyMs: 0 },
-]
+interface ApiStreamInfo {
+  stream_id: string
+  name: string
+  source: string
+  source_type: 'usb' | 'ip'
+  status: 'LIVE' | 'OFFLINE'
+  state: 'no_event' | 'smoke' | 'fire' | 'uncertain'
+  alert_active: boolean
+  confidence: number
+  window_hits: number
+  window_size: number
+  alarm_duration_sec: number
+  fps: number
+  inference_latency_ms: number
+  last_event: string | null
+  video_url: string
+}
 
-const INITIAL_ALERTS: AlertEvent[] = [
-  { id: 'A-1042', time: '14:33:05', camera: 'CAM-05', location: 'Fuel Storage', state: 'FIRE', confidence: 0.93, message: 'Persistent fire signature confirmed (5/5 windows).', acknowledged: false },
-  { id: 'A-1041', time: '14:32:18', camera: 'CAM-01', location: 'North Gate', state: 'SMOKE', confidence: 0.86, message: 'Upward plume motion verified. N-of-M gate triggered.', acknowledged: false },
-  { id: 'A-1040', time: '14:21:52', camera: 'CAM-04', location: 'Server Room', state: 'UNCERTAIN', confidence: 0.47, message: 'Borderline candidate logged (Phase 1: no alert action).', acknowledged: true },
-  { id: 'A-1039', time: '13:58:04', camera: 'CAM-03', location: 'Loading Dock', state: 'SMOKE', confidence: 0.79, message: 'Transient smoke candidate cleared after cooldown.', acknowledged: true },
-  { id: 'A-1038', time: '13:41:10', camera: 'CAM-01', location: 'North Gate', state: 'SMOKE', confidence: 0.81, message: 'Smoke plume detected; persistence confirmed (3/5).', acknowledged: true },
-]
+interface ApiAlertEvent {
+  stream_id: string
+  frame_index: number
+  timestamp_sec: number
+  state: 'no_event' | 'smoke' | 'fire' | 'uncertain'
+  active_class: string | null
+  confidence: number
+  alarm_duration_sec: number
+  reason: string
+}
 
-const METRICS: Metric[] = [
-  { label: 'mAP@50', value: '0.84', detail: 'Spatial baseline (YOLO11s)', tone: 'good' },
-  { label: 'Recall (fixed)', value: '0.91', detail: 'Operating point for FAH sweep', tone: 'good' },
-  { label: 'FAH', value: '0.42', detail: 'False alarms / hour (95% Poisson CI)', tone: 'good' },
-  { label: 'TTD (mean)', value: '4.3 s', detail: 'Detection delay from emergence', tone: 'neutral' },
-  { label: 'Inference', value: '64 ms', detail: 'Per 8-frame window (P50)', tone: 'good' },
-  { label: 'Throughput', value: '15.6 FPS', detail: 'End-to-end pipeline', tone: 'neutral' },
-]
+interface ApiMetricsSummary {
+  mode: 'mock' | 'live'
+  precision: number
+  recall: number
+  f1: number
+  ttd_sec: number | null
+  fah_per_hour: number
+  fah_ci_95: [number, number]
+  inference_latency_ms: number
+}
+
+function toAlertState(s: string): AlertState {
+  switch (s.toLowerCase()) {
+    case 'smoke':
+      return 'SMOKE'
+    case 'fire':
+      return 'FIRE'
+    case 'uncertain':
+      return 'UNCERTAIN'
+    default:
+      return 'NO_EVENT'
+  }
+}
 
 function stateLabel(state: AlertState): string {
   switch (state) {
-    case 'NO_EVENT': return 'No Event'
-    case 'SMOKE': return 'Smoke'
-    case 'FIRE': return 'Fire'
-    case 'UNCERTAIN': return 'Uncertain'
+    case 'NO_EVENT':
+      return 'No Event'
+    case 'SMOKE':
+      return 'Smoke'
+    case 'FIRE':
+      return 'Fire'
+    case 'UNCERTAIN':
+      return 'Uncertain'
   }
 }
 
 function stateTone(state: AlertState): string {
   switch (state) {
-    case 'NO_EVENT': return 'tone-safe'
-    case 'SMOKE': return 'tone-smoke'
-    case 'FIRE': return 'tone-fire'
-    case 'UNCERTAIN': return 'tone-uncertain'
+    case 'NO_EVENT':
+      return 'tone-safe'
+    case 'SMOKE':
+      return 'tone-smoke'
+    case 'FIRE':
+      return 'tone-fire'
+    case 'UNCERTAIN':
+      return 'tone-uncertain'
   }
 }
 
@@ -89,28 +130,243 @@ function formatClock(d: Date): string {
 }
 
 function App() {
-  const [selectedId, setSelectedId] = useState<string>(CAMERAS[0].id)
-  const [alerts, setAlerts] = useState<AlertEvent[]>(INITIAL_ALERTS)
+  const [cameras, setCameras] = useState<Camera[]>([])
+  const [selectedId, setSelectedId] = useState<string>('')
+  const [alerts, setAlerts] = useState<AlertEvent[]>([])
+  const [ackedIds, setAckedIds] = useState<Record<string, boolean>>({})
   const [filter, setFilter] = useState<'all' | 'active' | 'ack'>('all')
   const [now, setNow] = useState<Date>(new Date())
+  const [backendOnline, setBackendOnline] = useState<boolean>(false)
+  const [backendMode, setBackendMode] = useState<'mock' | 'live'>('mock')
+  const [cudaReady, setCudaReady] = useState<boolean>(false)
+  const [metricsSummary, setMetricsSummary] = useState<ApiMetricsSummary | null>(null)
+  const [sourceInput, setSourceInput] = useState<string>('')
+  const [connectBusy, setConnectBusy] = useState<boolean>(false)
+  const [connectError, setConnectError] = useState<string | null>(null)
+  const [alarmRinging, setAlarmRinging] = useState<boolean>(false)
+
+  const prevActiveRef = useRef<Record<string, boolean>>({})
+  const alarmTimerRef = useRef<number | null>(null)
+  const alarmBeepRef = useRef<number | null>(null)
+  const audioCtxRef = useRef<AudioContext | null>(null)
+
+  const stopAlarm = useCallback(() => {
+    if (alarmTimerRef.current !== null) {
+      window.clearTimeout(alarmTimerRef.current)
+      alarmTimerRef.current = null
+    }
+    if (alarmBeepRef.current !== null) {
+      window.clearInterval(alarmBeepRef.current)
+      alarmBeepRef.current = null
+    }
+    setAlarmRinging(false)
+  }, [])
+
+  const triggerAlarm = useCallback(
+    (durationSec: number) => {
+      stopAlarm()
+      setAlarmRinging(true)
+
+      const playBeep = () => {
+        try {
+          const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+          if (!AudioCtx) return
+          if (!audioCtxRef.current) {
+            audioCtxRef.current = new AudioCtx()
+          }
+          const ctx = audioCtxRef.current
+          if (ctx.state === 'suspended') {
+            void ctx.resume()
+          }
+          const osc = ctx.createOscillator()
+          const gain = ctx.createGain()
+          osc.type = 'sawtooth'
+          osc.frequency.setValueAtTime(880, ctx.currentTime)
+          gain.gain.setValueAtTime(0.15, ctx.currentTime)
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35)
+          osc.connect(gain)
+          gain.connect(ctx.destination)
+          osc.start()
+          osc.stop(ctx.currentTime + 0.36)
+        } catch {
+          // Ignore browser autoplay restrictions if user hasn't interacted yet.
+        }
+      }
+
+      playBeep()
+      alarmBeepRef.current = window.setInterval(playBeep, 700)
+      alarmTimerRef.current = window.setTimeout(() => {
+        stopAlarm()
+      }, durationSec * 1000)
+    },
+    [stopAlarm],
+  )
 
   useEffect(() => {
     const t = window.setInterval(() => setNow(new Date()), 1000)
-    return () => window.clearInterval(t)
-  }, [])
+    return () => {
+      window.clearInterval(t)
+      stopAlarm()
+    }
+  }, [stopAlarm])
+
+  const fetchBackendState = useCallback(async () => {
+    try {
+      const [healthRes, streamsRes, alertsRes, metricsRes] = await Promise.all([
+        fetch(`${API_BASE}/health`),
+        fetch(`${API_BASE}/api/v1/streams`),
+        fetch(`${API_BASE}/api/v1/alerts`),
+        fetch(`${API_BASE}/api/v1/metrics/summary`),
+      ])
+
+      if (healthRes.ok) {
+        const h = (await healthRes.json()) as { mode: 'mock' | 'live'; cuda: boolean }
+        setBackendOnline(true)
+        setBackendMode(h.mode)
+        setCudaReady(h.cuda)
+      }
+
+      if (streamsRes.ok) {
+        const rawStreams = (await streamsRes.json()) as ApiStreamInfo[]
+        const mapped: Camera[] = rawStreams.map((s) => ({
+          id: s.stream_id,
+          name: s.name,
+          source: s.source,
+          sourceType: s.source_type,
+          status: s.status,
+          state: toAlertState(s.state),
+          alertActive: s.alert_active,
+          confidence: s.confidence,
+          windowHits: s.window_hits,
+          windowSize: s.window_size,
+          alarmDurationSec: s.alarm_duration_sec,
+          lastEvent: s.last_event ?? '—',
+          fps: s.fps,
+          latencyMs: s.inference_latency_ms,
+          videoUrl: `${API_BASE}${s.video_url}`,
+        }))
+
+        // Trigger alarm on rising edge when any connected camera enters active alert.
+        for (const cam of mapped) {
+          const wasActive = prevActiveRef.current[cam.id] ?? false
+          if (cam.alertActive && !wasActive) {
+            triggerAlarm(cam.alarmDurationSec)
+          }
+          prevActiveRef.current[cam.id] = cam.alertActive
+        }
+
+        setCameras(mapped)
+        setSelectedId((prev) => {
+          if (mapped.length === 0) return ''
+          return mapped.some((c) => c.id === prev) ? prev : mapped[0].id
+        })
+      }
+
+      if (alertsRes.ok) {
+        const rawAlerts = (await alertsRes.json()) as ApiAlertEvent[]
+        const mappedAlerts: AlertEvent[] = rawAlerts
+          .slice()
+          .reverse()
+          .map((a, idx) => {
+            const id = `${a.stream_id}-${a.frame_index}-${idx}`
+            return {
+              id,
+              time: `${a.timestamp_sec.toFixed(1)}s`,
+              camera: a.stream_id,
+              state: toAlertState(a.state) as Exclude<AlertState, 'NO_EVENT'>,
+              confidence: a.confidence,
+              alarmDurationSec: a.alarm_duration_sec,
+              message: `${a.reason} (alarm ${a.alarm_duration_sec}s)`,
+              acknowledged: Boolean(ackedIds[id]),
+            }
+          })
+        setAlerts(mappedAlerts)
+      }
+
+      if (metricsRes.ok) {
+        setMetricsSummary((await metricsRes.json()) as ApiMetricsSummary)
+      }
+    } catch {
+      setBackendOnline(false)
+    }
+  }, [ackedIds, triggerAlarm])
+
+  useEffect(() => {
+    void fetchBackendState()
+    const poll = window.setInterval(() => {
+      void fetchBackendState()
+    }, 1500)
+    return () => window.clearInterval(poll)
+  }, [fetchBackendState])
+
+  async function handleScanCameras() {
+    setConnectError(null)
+    setConnectBusy(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/streams/scan`, { method: 'POST' })
+      if (!res.ok) {
+        setConnectError('USB camera scan failed.')
+      }
+      await fetchBackendState()
+    } catch {
+      setConnectError('Cannot reach backend at ' + API_BASE)
+    } finally {
+      setConnectBusy(false)
+    }
+  }
+
+  async function handleConnectSource(e: React.FormEvent) {
+    e.preventDefault()
+    if (!sourceInput.trim()) return
+    setConnectError(null)
+    setConnectBusy(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/streams/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: sourceInput.trim() }),
+      })
+      if (!res.ok) {
+        const err = (await res.json()) as { detail?: string }
+        setConnectError(err.detail ?? 'Failed to connect source')
+      } else {
+        setSourceInput('')
+      }
+      await fetchBackendState()
+    } catch {
+      setConnectError('Cannot reach backend at ' + API_BASE)
+    } finally {
+      setConnectBusy(false)
+    }
+  }
+
+  async function handleDisconnect(streamId: string) {
+    try {
+      await fetch(`${API_BASE}/api/v1/streams/${encodeURIComponent(streamId)}`, {
+        method: 'DELETE',
+      })
+      await fetchBackendState()
+    } catch {
+      // Ignore network errors; next poll will reconcile.
+    }
+  }
 
   const selected = useMemo(
-    () => CAMERAS.find((c) => c.id === selectedId) ?? CAMERAS[0],
-    [selectedId],
+    () => cameras.find((c) => c.id === selectedId) ?? cameras[0] ?? null,
+    [cameras, selectedId],
   )
 
   const counts = useMemo(() => {
-    const fire = CAMERAS.filter((c) => c.state === 'FIRE').length
-    const smoke = CAMERAS.filter((c) => c.state === 'SMOKE').length
-    const uncertain = CAMERAS.filter((c) => c.state === 'UNCERTAIN').length
-    const online = CAMERAS.filter((c) => c.status !== 'OFFLINE').length
-    return { fire, smoke, uncertain, online, total: CAMERAS.length }
-  }, [])
+    const fire = cameras.filter((c) => c.state === 'FIRE').length
+    const smoke = cameras.filter((c) => c.state === 'SMOKE').length
+    const uncertain = cameras.filter((c) => c.state === 'UNCERTAIN').length
+    const online = cameras.filter((c) => c.status !== 'OFFLINE').length
+    const meanLat =
+      cameras.length > 0
+        ? Math.round(cameras.reduce((acc, c) => acc + c.latencyMs, 0) / cameras.length)
+        : 0
+    return { fire, smoke, uncertain, online, total: cameras.length, meanLat }
+  }, [cameras])
 
   const filteredAlerts = useMemo(() => {
     if (filter === 'active') return alerts.filter((a) => !a.acknowledged)
@@ -118,11 +374,55 @@ function App() {
     return alerts
   }, [alerts, filter])
 
+  const metricsCards: Metric[] = useMemo(() => {
+    const m = metricsSummary
+    return [
+      {
+        label: 'Backend mode',
+        value: backendOnline ? backendMode.toUpperCase() : 'OFFLINE',
+        detail: cudaReady ? 'CUDA GPU ready' : 'CPU fallback',
+        tone: backendOnline ? 'good' : 'warn',
+      },
+      {
+        label: 'Recall',
+        value: m ? m.recall.toFixed(2) : '—',
+        detail: 'Target >= 0.90',
+        tone: 'neutral',
+      },
+      {
+        label: 'FAH (95% CI)',
+        value: m ? m.fah_per_hour.toFixed(2) : '—',
+        detail: m ? `[${m.fah_ci_95[0].toFixed(2)}, ${m.fah_ci_95[1].toFixed(2)}] / hr` : 'Poisson CI',
+        tone: 'good',
+      },
+      {
+        label: 'TTD (mean)',
+        value: m && m.ttd_sec !== null ? `${m.ttd_sec.toFixed(1)} s` : '—',
+        detail: 'Target 3–6 s',
+        tone: 'neutral',
+      },
+      {
+        label: 'Live latency',
+        value: `${counts.meanLat} ms`,
+        detail: 'Target < 80 ms / frame',
+        tone: counts.meanLat < 80 ? 'good' : 'warn',
+      },
+      {
+        label: 'Alarm duration',
+        value: selected ? `${selected.alarmDurationSec} s` : '5 s',
+        detail: '5s prototype · 120s default',
+        tone: 'neutral',
+      },
+    ]
+  }, [backendOnline, backendMode, cudaReady, metricsSummary, counts.meanLat, selected])
+
   function acknowledge(id: string) {
-    setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a)))
+    setAckedIds((prev) => ({ ...prev, [id]: true }))
   }
   function acknowledgeAll() {
-    setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })))
+    const next: Record<string, boolean> = {}
+    for (const a of alerts) next[a.id] = true
+    setAckedIds((prev) => ({ ...prev, ...next }))
   }
 
   return (
@@ -143,105 +443,108 @@ function App() {
           </div>
           <div className="brand-name">
             <span className="brand-title">CCTV Fire Vision</span>
-            <span className="brand-sub">Spatiotemporal smoke &amp; fire detection</span>
+            <span className="brand-sub">Dynamic multi-camera smoke &amp; fire detection</span>
           </div>
         </div>
 
         <div className="topbar-right">
+          {alarmRinging && (
+            <button type="button" className="btn-ack" onClick={stopAlarm}>
+              Silence Alarm
+            </button>
+          )}
           <div className="system-pill">
-            <span className="dot dot-live" aria-hidden="true"></span>
-            <span className="system-pill-label">System</span>
-            <span className="system-pill-value">Operational</span>
+            <span className={`dot ${backendOnline ? 'dot-live' : ''}`} aria-hidden="true"></span>
+            <span className="system-pill-label">Backend</span>
+            <span className="system-pill-value">{backendOnline ? 'Connected' : 'Offline'}</span>
           </div>
           <div className="clock" aria-label="Current time">
             <span className="clock-label">Local time</span>
             <span className="clock-value mono">{formatClock(now)}</span>
-          </div>
-          <div className="operator">
-            <div className="operator-avatar" aria-hidden="true">SK</div>
-            <div className="operator-meta">
-              <span className="operator-name">Operator</span>
-              <span className="operator-role">Monitoring Console</span>
-            </div>
           </div>
         </div>
       </header>
 
       <div className="workspace">
         <aside className="sidebar">
-          <div className="sidebar-section">
-            <p className="nav-label">Console</p>
-            <nav className="nav">
-              <button type="button" className="nav-item active">
-                <span className="nav-icon" aria-hidden="true">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M4 5h7v6H4V5Zm9 0h7v6h-7V5ZM4 13h7v6H4v-6Zm9 0h7v6h-7v-6Z" stroke="currentColor" strokeWidth="1.5"/></svg>
-                </span>
-                <span className="nav-text">Live monitoring</span>
-              </button>
-              <button type="button" className="nav-item">
-                <span className="nav-icon" aria-hidden="true">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 8v5l3 2M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
-                </span>
-                <span className="nav-text">Event history</span>
-                <span className="nav-badge">{alerts.length}</span>
-              </button>
-              <button type="button" className="nav-item">
-                <span className="nav-icon" aria-hidden="true">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M7 12h10M10 17h4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
-                </span>
-                <span className="nav-text">Analytics</span>
-              </button>
-              <button type="button" className="nav-item">
-                <span className="nav-icon" aria-hidden="true">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" stroke="currentColor" strokeWidth="1.5"/><path d="M19 12a7 7 0 0 0-.1-1l2.1-1.6-1.5-2.6-2.4 1a7 7 0 0 0-1.7-1l-.3-2.6h-3L11.8 6.8a7 7 0 0 0-1.7 1l-2.4-1-1.5 2.6L8.3 11a7 7 0 0 0 0 2l-2.1 1.6 1.5 2.6 2.4-1c.5.4 1.1.8 1.7 1l.3 2.6h3l.3-2.6c.6-.2 1.2-.6 1.7-1l2.4 1 1.5-2.6L18.9 13c.1-.3.1-.7.1-1Z" stroke="currentColor" strokeWidth="1.2"/></svg>
-                </span>
-                <span className="nav-text">System settings</span>
-              </button>
-            </nav>
-          </div>
-
           <div className="sidebar-section sidebar-section-cameras">
             <div className="section-head">
-              <p className="nav-label">Cameras</p>
-              <span className="count-pill">{counts.online}/{counts.total} online</span>
+              <p className="nav-label">Connected Cameras</p>
+              <span className="count-pill">{counts.online} active</span>
             </div>
-            <ul className="camera-list">
-              {CAMERAS.map((cam) => (
-                <li key={cam.id}>
-                  <button
-                    type="button"
-                    className={`camera-item ${selectedId === cam.id ? 'selected' : ''}`}
-                    onClick={() => setSelectedId(cam.id)}
-                  >
-                    <span className={`status-dot status-${cam.status.toLowerCase()}`} aria-hidden="true"></span>
-                    <span className="camera-item-main">
-                      <span className="camera-item-name">{cam.name}</span>
-                      <span className="camera-item-id mono">{cam.id}</span>
-                    </span>
-                    <span className={`state-pill ${stateTone(cam.state)}`}>{stateLabel(cam.state)}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
+
+            {cameras.length === 0 ? (
+              <p className="panel-sub" style={{ padding: '8px 4px' }}>
+                No cameras connected yet.
+              </p>
+            ) : (
+              <ul className="camera-list">
+                {cameras.map((cam) => (
+                  <li key={cam.id}>
+                    <button
+                      type="button"
+                      className={`camera-item ${selected?.id === cam.id ? 'selected' : ''}`}
+                      onClick={() => setSelectedId(cam.id)}
+                    >
+                      <span className={`status-dot status-${cam.status.toLowerCase()}`} aria-hidden="true"></span>
+                      <span className="camera-item-main">
+                        <span className="camera-item-name">{cam.name}</span>
+                        <span className="camera-item-id mono">{cam.id} · src={cam.source}</span>
+                      </span>
+                      <span className={`state-pill ${stateTone(cam.state)}`}>{stateLabel(cam.state)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={handleScanCameras}
+                disabled={connectBusy}
+              >
+                {connectBusy ? 'Scanning...' : 'Scan USB Cameras'}
+              </button>
+              <form onSubmit={handleConnectSource} style={{ display: 'flex', gap: '6px' }}>
+                <input
+                  type="text"
+                  value={sourceInput}
+                  onChange={(e) => setSourceInput(e.target.value)}
+                  placeholder="0, 1, http://ip:8080/video, rtsp://..."
+                  style={{ flex: 1, minWidth: 0, padding: '6px 8px', borderRadius: '6px', border: '1px solid #334155', background: '#0f172a', color: '#f8fafc', fontSize: '12px' }}
+                />
+                <button type="submit" className="btn-ack" disabled={connectBusy}>
+                  Add
+                </button>
+              </form>
+              {connectError && (
+                <p className="tone-fire-text" style={{ fontSize: '12px', margin: 0 }}>{connectError}</p>
+              )}
+            </div>
           </div>
 
           <div className="sidebar-foot">
             <p className="sidebar-foot-label">Pipeline</p>
-            <p className="sidebar-foot-value">YOLO11s + ConvLSTM + Flow + N-of-M</p>
-            <p className="sidebar-foot-meta">Phase 1 · 640×640 · 2 FPS · 8-frame window</p>
+            <p className="sidebar-foot-value">YOLO11s + N-of-M PersistenceGate</p>
+            <p className="sidebar-foot-meta">640×640 · 2 FPS · 3-of-5 gate · 5s proto alarm</p>
           </div>
         </aside>
+
         <main className="main">
           <div className="page-head">
             <div>
               <p className="eyebrow">Monitoring / Live overview</p>
               <h1 className="page-title">Live monitoring</h1>
-              <p className="page-sub">Real-time spatiotemporal detection across connected surveillance feeds.</p>
+              <p className="page-sub">
+                Dynamic slots: only connected cameras appear below.
+              </p>
             </div>
             <div className="page-head-actions">
-              <span className="meta-chip"><span className="meta-label">Model</span><span className="meta-value mono">yolo11s.pt</span></span>
+              <span className="meta-chip"><span className="meta-label">Model</span><span className="meta-value mono">yolo11s_fire_smoke.pt</span></span>
               <span className="meta-chip"><span className="meta-label">Gate</span><span className="meta-value mono">3-of-5</span></span>
-              <span className="meta-chip"><span className="meta-label">Window</span><span className="meta-value mono">8f / 2 FPS</span></span>
+              <span className="meta-chip"><span className="meta-label">Alarm</span><span className="meta-value mono">{selected ? `${selected.alarmDurationSec}s` : '5s'}</span></span>
             </div>
           </div>
 
@@ -257,105 +560,102 @@ function App() {
               <p className="summary-detail">Reserved for Phase 2 sigma routing</p>
             </div>
             <div className="summary-card">
-              <p className="summary-label">Cameras online</p>
-              <p className="summary-value">{counts.online}<span className="summary-value-muted">/{counts.total}</span></p>
-              <p className="summary-detail">1 offline · 1 under review</p>
+              <p className="summary-label">Cameras connected</p>
+              <p className="summary-value">{counts.online}</p>
+              <p className="summary-detail">Dynamic camera slots</p>
             </div>
             <div className="summary-card">
               <p className="summary-label">Mean inference</p>
-              <p className="summary-value">64<span className="summary-unit">ms</span></p>
-              <p className="summary-detail">Target &lt; 80 ms / window</p>
+              <p className="summary-value">{counts.meanLat}<span className="summary-unit">ms</span></p>
+              <p className="summary-detail">Target &lt; 80 ms / frame</p>
             </div>
           </section>
 
           <div className="content-grid">
             <section className="panel panel-feed">
-              <div className="panel-head">
-                <div>
-                  <div className="panel-title-row">
-                    <h2 className="panel-title">{selected.name}</h2>
-                    <span className={`state-pill ${stateTone(selected.state)}`}>{stateLabel(selected.state)}</span>
-                  </div>
-                  <p className="panel-sub mono">{selected.id} · {selected.location}</p>
-                </div>
-                <div className="panel-head-right">
-                  <span className={`live-badge ${selected.status === 'LIVE' ? 'is-live' : ''}`}>
-                    <span className="live-badge-dot" aria-hidden="true"></span>
-                    {selected.status === 'LIVE' ? 'LIVE' : selected.status}
-                  </span>
-                </div>
-              </div>
-
-              <div className="feed">
-                <div className="feed-media">
-                  <div className="feed-grid" aria-hidden="true"></div>
-                  <div className="feed-vignette" aria-hidden="true"></div>
-                  <div className="feed-overlay-top">
-                    <span className="feed-tag">{selected.id}</span>
-                    <span className="feed-tag">{selected.location}</span>
-                    <span className="feed-tag feed-tag-right mono">{formatClock(now)}</span>
-                  </div>
-
-                  {selected.state !== 'NO_EVENT' && selected.state !== 'UNCERTAIN' && (
-                    <div className={`detection-box ${selected.state === 'FIRE' ? 'box-fire' : 'box-smoke'}`}>
-                      <span className="detection-label">
-                        {stateLabel(selected.state)} {formatPct(selected.confidence)}
+              {selected ? (
+                <>
+                  <div className="panel-head">
+                    <div>
+                      <div className="panel-title-row">
+                        <h2 className="panel-title">{selected.name}</h2>
+                        <span className={`state-pill ${stateTone(selected.state)}`}>{stateLabel(selected.state)}</span>
+                      </div>
+                      <p className="panel-sub mono">{selected.id} · source={selected.source}</p>
+                    </div>
+                    <div className="panel-head-right" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <span className={`live-badge ${selected.status === 'LIVE' ? 'is-live' : ''}`}>
+                        <span className="live-badge-dot" aria-hidden="true"></span>
+                        {selected.status}
                       </span>
-                      <span className="detection-corner tl" aria-hidden="true"></span>
-                      <span className="detection-corner tr" aria-hidden="true"></span>
-                      <span className="detection-corner bl" aria-hidden="true"></span>
-                      <span className="detection-corner br" aria-hidden="true"></span>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        onClick={() => handleDisconnect(selected.id)}
+                      >
+                        Disconnect
+                      </button>
                     </div>
-                  )}
-
-                  {selected.state === 'UNCERTAIN' && (
-                    <div className="detection-box box-uncertain">
-                      <span className="detection-label">Uncertain {formatPct(selected.confidence)}</span>
-                    </div>
-                  )}
-
-                  <div className="feed-overlay-bottom">
-                    <span className="feed-tag">{selected.fps.toFixed(1)} FPS</span>
-                    <span className="feed-tag">{selected.latencyMs} ms</span>
-                    <span className="feed-tag">640×640</span>
-                    <span className="feed-tag">N-of-M {selected.windowHits}/{selected.windowSize}</span>
                   </div>
 
-                  {selected.status === 'OFFLINE' && (
-                    <div className="feed-offline">
-                      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 8a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8Zm13 2 3-2v8l-3-2v-4Z" stroke="currentColor" strokeWidth="1.5"/><path d="m3 3 18 18" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
-                      <p className="feed-offline-title">Feed offline</p>
-                      <p className="feed-offline-sub">No signal from {selected.id}. Check camera connection.</p>
+                  <div className="feed">
+                    <div className="feed-media" style={{ position: 'relative' }}>
+                      <img
+                        key={selected.id}
+                        src={selected.videoUrl}
+                        alt={`${selected.name} live stream`}
+                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', display: 'block', zIndex: 1 }}
+                      />
+                      <div className="feed-overlay-top">
+                        <span className="feed-tag">{selected.id}</span>
+                        <span className="feed-tag">{selected.sourceType.toUpperCase()}</span>
+                        <span className="feed-tag feed-tag-right mono">{formatClock(now)}</span>
+                      </div>
+                      <div className="feed-overlay-bottom">
+                        <span className="feed-tag">{selected.fps.toFixed(1)} FPS</span>
+                        <span className="feed-tag">{selected.latencyMs} ms</span>
+                        <span className="feed-tag">N-of-M {selected.windowHits}/{selected.windowSize}</span>
+                      </div>
                     </div>
-                  )}
-                </div>
-              </div>
+                  </div>
 
-              <div className="feed-footer">
-                <div className="feed-stat">
-                  <span className="feed-stat-label">Confidence</span>
-                  <span className="feed-stat-value mono">{formatPct(selected.confidence)}</span>
+                  <div className="feed-footer">
+                    <div className="feed-stat">
+                      <span className="feed-stat-label">Confidence</span>
+                      <span className="feed-stat-value mono">{formatPct(selected.confidence)}</span>
+                    </div>
+                    <div className="feed-stat">
+                      <span className="feed-stat-label">Window hits</span>
+                      <span className="feed-stat-value mono">{selected.windowHits} / {selected.windowSize}</span>
+                    </div>
+                    <div className="feed-stat">
+                      <span className="feed-stat-label">Last alert</span>
+                      <span className="feed-stat-value mono">{selected.lastEvent}</span>
+                    </div>
+                    <div className="feed-stat">
+                      <span className="feed-stat-label">Gate state</span>
+                      <span className={`feed-stat-value ${stateTone(selected.state)}-text`}>{stateLabel(selected.state)}</span>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="feed" style={{ minHeight: '320px', display: 'flex', alignItems: 'center', justifyContent: 'center', flexDirection: 'column', gap: '12px', padding: '24px' }}>
+                  <p className="feed-offline-title">No cameras connected</p>
+                  <p className="feed-offline-sub" style={{ textAlign: 'center', maxWidth: '420px' }}>
+                    Connect your mobile camera (DroidCam / Iriun USB index <code>1</code> or IP Webcam URL <code>http://&lt;phone-ip&gt;:8080/video</code>) or click <strong>Scan USB Cameras</strong> in the sidebar.
+                  </p>
+                  <button type="button" className="btn-ack" onClick={handleScanCameras} disabled={connectBusy}>
+                    {connectBusy ? 'Scanning...' : 'Scan USB Cameras'}
+                  </button>
                 </div>
-                <div className="feed-stat">
-                  <span className="feed-stat-label">Window hits</span>
-                  <span className="feed-stat-value mono">{selected.windowHits} / {selected.windowSize}</span>
-                </div>
-                <div className="feed-stat">
-                  <span className="feed-stat-label">Last event</span>
-                  <span className="feed-stat-value mono">{selected.lastEvent}</span>
-                </div>
-                <div className="feed-stat">
-                  <span className="feed-stat-label">Gate state</span>
-                  <span className={`feed-stat-value ${stateTone(selected.state)}-text`}>{stateLabel(selected.state)}</span>
-                </div>
-              </div>
+              )}
             </section>
 
             <section className="panel panel-alerts">
               <div className="panel-head">
                 <div>
                   <h2 className="panel-title">Alert feed</h2>
-                  <p className="panel-sub">Recent detections and system events.</p>
+                  <p className="panel-sub">Confirmed detections from PersistenceGate.</p>
                 </div>
                 <button type="button" className="btn-ghost" onClick={acknowledgeAll}>Acknowledge all</button>
               </div>
@@ -367,32 +667,38 @@ function App() {
               </div>
 
               <ul className="alert-list">
-                {filteredAlerts.map((a) => (
-                  <li key={a.id} className={`alert-item ${a.acknowledged ? 'is-ack' : ''}`}>
-                    <div className={`alert-indicator ${stateTone(a.state)}`} aria-hidden="true"></div>
+                {filteredAlerts.length === 0 ? (
+                  <li className="alert-item">
                     <div className="alert-body">
-                      <div className="alert-top">
-                        <span className={`alert-state ${stateTone(a.state)}-text`}>{stateLabel(a.state)}</span>
-                        <span className="alert-time mono">{a.time}</span>
-                      </div>
-                      <p className="alert-msg">{a.message}</p>
-                      <div className="alert-meta">
-                        <span className="mono">{a.camera}</span>
-                        <span className="meta-sep" aria-hidden="true">·</span>
-                        <span>{a.location}</span>
-                        <span className="meta-sep" aria-hidden="true">·</span>
-                        <span className="mono">{formatPct(a.confidence)}</span>
-                      </div>
-                    </div>
-                    <div className="alert-action">
-                      {a.acknowledged ? (
-                        <span className="ack-label">Ack'd</span>
-                      ) : (
-                        <button type="button" className="btn-ack" onClick={() => acknowledge(a.id)} aria-label={`Acknowledge ${a.id}`}>Ack</button>
-                      )}
+                      <p className="alert-msg">No confirmed alerts yet.</p>
                     </div>
                   </li>
-                ))}
+                ) : (
+                  filteredAlerts.map((a) => (
+                    <li key={a.id} className={`alert-item ${a.acknowledged ? 'is-ack' : ''}`}>
+                      <div className={`alert-indicator ${stateTone(a.state)}`} aria-hidden="true"></div>
+                      <div className="alert-body">
+                        <div className="alert-top">
+                          <span className={`alert-state ${stateTone(a.state)}-text`}>{stateLabel(a.state)}</span>
+                          <span className="alert-time mono">{a.time}</span>
+                        </div>
+                        <p className="alert-msg">{a.message}</p>
+                        <div className="alert-meta">
+                          <span className="mono">{a.camera}</span>
+                          <span className="meta-sep" aria-hidden="true">·</span>
+                          <span className="mono">{formatPct(a.confidence)}</span>
+                        </div>
+                      </div>
+                      <div className="alert-action">
+                        {a.acknowledged ? (
+                          <span className="ack-label">Ack&apos;d</span>
+                        ) : (
+                          <button type="button" className="btn-ack" onClick={() => acknowledge(a.id)} aria-label={`Acknowledge ${a.id}`}>Ack</button>
+                        )}
+                      </div>
+                    </li>
+                  ))
+                )}
               </ul>
             </section>
           </div>
@@ -400,13 +706,12 @@ function App() {
           <section className="panel panel-metrics">
             <div className="panel-head">
               <div>
-                <h2 className="panel-title">Model performance</h2>
-                <p className="panel-sub">Phase 1 evaluation snapshot (video-level held-out split, 3-seed mean).</p>
+                <h2 className="panel-title">Model &amp; system telemetry</h2>
+                <p className="panel-sub">Live backend status and Phase 1 evaluation metrics.</p>
               </div>
-              <span className="meta-chip"><span className="meta-label">Split</span><span className="meta-value">Held-out / video-level</span></span>
             </div>
             <div className="metrics-grid">
-              {METRICS.map((m) => (
+              {metricsCards.map((m) => (
                 <div key={m.label} className="metric-card">
                   <p className="metric-label">{m.label}</p>
                   <p className={`metric-value ${m.tone === 'good' ? 'metric-good' : ''}`}>{m.value}</p>
@@ -417,8 +722,8 @@ function App() {
           </section>
 
           <footer className="footer">
-            <p>Phase 1 detection engine · Deterministic N-of-M gate · UNCERTAIN reserved for Phase 2 (sigma routing)</p>
-            <p className="mono dim">cctv-fire-vision / build dev</p>
+            <p>Phase 1 detection engine · Dynamic camera slots · 3-of-5 PersistenceGate</p>
+            <p className="mono dim">cctv-fire-vision</p>
           </footer>
         </main>
       </div>
