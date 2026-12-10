@@ -59,6 +59,12 @@ decision_gate:
   temperature: null
   uncertainty_threshold: null
 
+alarm:
+  default_duration_sec: 120     # Production default alarm duration (2 minutes)
+  prototype_duration_sec: 5     # Prototyping alarm duration (5 seconds)
+  use_prototype_duration: true  # Set false in production to use 120s default
+  webhook_url: null             # Optional ntfy.sh / webhook URL (or ALERT_WEBHOOK_URL env)
+
 evaluation:
   iou_threshold: 0.5
   target_recall: 0.90

@@ -66,10 +66,33 @@ npm --prefix frontend\my-app run dev -- --port 5173
 .\.venv\Scripts\python.exe run_eval.py --config shared/configs/config.yaml --dry-run
 ```
 
-### 4.2 Run Standalone Video / Webcam Detection
-```powershell
-.\.venv\Scripts\python.exe scripts/detect_video.py --source path\to\video.mp4 --model path\to\best.pt --save-video outputs\demo.mp4
-```
+### 4.2 Run Standalone Video / Real-Time Camera Detection
+
+- **Video File (`.mp4`):**
+  ```powershell
+  .\.venv\Scripts\python.exe scripts/detect_video.py --source path\to\video.mp4 --model outputs/weights/yolo11s_fire_smoke.pt --save-video outputs\demo.mp4
+  ```
+
+- **Laptop Webcam (`--source 0`, press `q` to quit):**
+  ```powershell
+  .\.venv\Scripts\python.exe scripts/detect_video.py --source 0 --model outputs/weights/yolo11s_fire_smoke.pt --show
+  ```
+
+- **IP CCTV Camera (RTSP Stream):**
+  ```powershell
+  .\.venv\Scripts\python.exe scripts/detect_video.py --source "rtsp://user:pass@<camera-ip>:554/stream1" --model outputs/weights/yolo11s_fire_smoke.pt --show
+  ```
+
+- **Android Mobile Phone Camera:**
+  Android phones connect over USB as `WPD` (MTP storage) by default rather than a UVC camera. To stream your phone camera into `detect_video.py`:
+  1. **USB Webcam (Iriun Webcam / DroidCam):** Install the app on your phone + Windows client so it registers as camera index `1`:
+     ```powershell
+     .\.venv\Scripts\python.exe scripts/detect_video.py --source 1 --model outputs/weights/yolo11s_fire_smoke.pt --show
+     ```
+  2. **Direct HTTP Stream (IP Webcam app — no PC driver required):** Start the server on your phone and pass its stream URL:
+     ```powershell
+     .\.venv\Scripts\python.exe scripts/detect_video.py --source "http://<phone-ip>:8080/video" --model outputs/weights/yolo11s_fire_smoke.pt --show
+     ```
 
 ### 4.3 Run Automated Tests
 ```powershell

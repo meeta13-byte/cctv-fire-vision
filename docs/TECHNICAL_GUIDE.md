@@ -14,6 +14,7 @@ cctv-fire-vision/
 │   ├── api/
 │   │   ├── __init__.py
 │   │   ├── app.py
+│   │   ├── camera_worker.py
 │   │   ├── routes.py
 │   │   ├── schemas.py
 │   │   └── stream_manager.py
@@ -76,7 +77,6 @@ cctv-fire-vision/
 │   └── manifests/.gitkeep
 ├── docs/
 │   ├── TECHNICAL_GUIDE.md
-│   ├── RUN_GUIDE.md
 │   ├── GLOBAL_PARALLEL_DEV_PLAN.md
 │   ├── BACKEND_FRONTEND_SPEC.md
 │   ├── BACKEND_DEV_PLAN.md
@@ -101,6 +101,7 @@ cctv-fire-vision/
 ├── Dockerfile.cpu
 ├── docker-compose.yml
 ├── README.md
+├── RUN_GUIDE.md
 ├── dataset.md
 ├── requirements.txt
 └── run_eval.py
@@ -133,7 +134,8 @@ cctv-fire-vision/
 | :--- | :--- |
 | `backend/__init__.py` | Package marker exposing `__version__`. |
 | `backend/api/app.py` | `create_app()` — FastAPI application factory, CORS middleware (ports `5173`, `3000`, `8501`), and `lifespan` hook initializing `StreamManager`. |
-| `backend/api/routes.py` | Defines REST & WebSocket endpoints: `health()`, `infer_window()`, `list_alerts()`, `metrics_summary()`, `reset_stream()`, and `stream_events()` (WS). |
+| `backend/api/camera_worker.py` | `CameraWorker`, `probe_usb_cameras()` — background thread reading USB/IP camera frames, running YOLO11s + `PersistenceGate`, and buffering annotated JPEG frames. |
+| `backend/api/routes.py` | Defines REST & WebSocket endpoints: `health()`, `list_streams()`, `scan_streams()`, `connect_stream()`, `disconnect_stream()`, `stream_video_mjpeg()`, `infer_window()`, `list_alerts()`, `metrics_summary()`, `reset_stream()`, and `stream_events()` (WS). |
 | `backend/api/schemas.py` | Pydantic v2 DTOs: `SpatialDetectionSchema`, `TemporalScoresSchema`, `PhysicsSchema`, `DecisionSchema`, `WindowInferenceRequest`, `WindowInferenceResponse`, `AlertEventSchema`, `MetricsSummaryResponse`, `HealthResponse`, `ResetStreamResponse`. |
 | `backend/api/stream_manager.py` | `StreamManager` — loads `shared/configs/config.yaml`, resolves `mock` vs `live` mode, isolates one `PersistenceGate` per `stream_id`, runs `infer_window()`, stores alerts (`get_alerts()`), and serves `get_metrics_summary()`. |
 | `backend/decision/state.py` | `AlertState` (`SMOKE`, `FIRE`, `UNCERTAIN`, `NO_EVENT`), `FrameEvidence`, and `GateDecision` dataclasses. |
@@ -166,7 +168,7 @@ cctv-fire-vision/
 | `frontend/my-app/tsconfig*.json` / `eslint.config.js` | TypeScript compiler configs and ESLint rules. |
 | `shared/configs/config.yaml` | Single source of truth for hyperparameters, thresholds, and paths. |
 | `shared/contracts/openapi.json` | Exported FastAPI OpenAPI schema for Frontend type generation. |
-| `scripts/detect_video.py` | Standalone CLI (`parse_args()`, `main()`) running YOLO `.pt` weights + `PersistenceGate` on video/webcam with snapshot saving. |
+| `scripts/detect_video.py` | Standalone CLI (`parse_args()`, `main()`) running YOLO `.pt` weights + `PersistenceGate` on `.mp4` files, RTSP CCTV streams, laptop webcam (`0`), USB mobile webcam (`1` via Iriun/DroidCam), or HTTP streams (`IP Webcam`) with snapshot saving. |
 | `run_eval.py` | **Main evaluation CLI entrypoint** (`load_config()`, `parse_args()`, `main()`) and default `Dockerfile`/`Dockerfile.cpu` `CMD`. Loads `shared/configs/config.yaml`, initializes `get_logger()` and `set_seed()`, validates config with `--dry-run`, and serves as the Phase 2 hook for full dataset evaluation (`mAP`, `TTD`, `FAH` + 95% Poisson CI). |
 | `tests/test_api.py` | FastAPI REST & WebSocket integration tests (`TestBackendAPI`). |
 | `tests/test_gate.py` | `PersistenceGate`, 4-state enum, and Phase 2 stub unit tests (`TestPersistenceGate`). |
@@ -180,7 +182,7 @@ cctv-fire-vision/
 | `.gitignore` / `.dockerignore` | Excludes `.venv/`, caches, weights, and large local data from Git and Docker build contexts. |
 | `docs/TECHNICAL_GUIDE.md` | This guide — complete tree, folder roles, and file-by-file reference. |
 | `docs/MODEL_BASELINE_AND_FINETUNING.md` | Timestamped YOLO11s baseline metrics, multi-camera location hierarchy, and application-specific fine-tuning/evaluation steps. |
-| `docs/RUN_GUIDE.md` | Step-by-step setup and run guide for Backend, Frontend, CLI tools, tests, and Docker. |
+| `RUN_GUIDE.md` | Step-by-step setup and run guide (root) for Backend, Frontend, CLI/Camera tools, tests, and Docker. |
 | `docs/GLOBAL_PARALLEL_DEV_PLAN.md` | Parallel track ownership, OpenAPI sync workflow, and merge rules. |
 | `docs/BACKEND_FRONTEND_SPEC.md` | Canonical model output shapes, FastAPI endpoints, and UI spec. |
 | `docs/BACKEND_DEV_PLAN.md` / `FRONTEND_DEV_PLAN.md` | Track-specific implementation checklists for Backend and Frontend. |
@@ -191,7 +193,7 @@ cctv-fire-vision/
 ## 4. End-to-End Request & Data Flow
 
 ```text
-Video / Frames
+Video / Live Camera (RTSP | Webcam 0/1 | HTTP Stream | MP4)
    │
    ▼
 [model/data] FrameExtractor (2-3 FPS) ──► SlidingWindowDataset (T=8, stride=2)

@@ -1,16 +1,21 @@
 """FastAPI REST and WebSocket routes for cctv-fire-vision."""
 
-from typing import List, Optional
+import asyncio
+from typing import AsyncIterator, List, Optional
 
-from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from backend import __version__
 from backend.api.schemas import (
     AlertEventSchema,
+    ConnectStreamRequest,
     HealthResponse,
     MetricsSummaryResponse,
     ResetStreamResponse,
+    ScanCamerasResponse,
+    StreamInfoSchema,
     WindowInferenceRequest,
     WindowInferenceResponse,
 )
@@ -21,7 +26,6 @@ router = APIRouter()
 
 
 def _get_manager(request: Request) -> StreamManager:
-    """Retrieve the shared StreamManager instance stored on FastAPI app.state."""
     return request.app.state.stream_manager
 
 
@@ -33,8 +37,90 @@ def health(request: Request) -> HealthResponse:
         status="ok",
         cuda=manager.cuda,
         mode=manager.mode,
-        active_streams=len(manager.gates),
+        active_streams=len(manager.workers) or len(manager.gates),
         version=__version__,
+    )
+
+
+@router.get(
+    "/api/v1/streams",
+    response_model=List[StreamInfoSchema],
+    tags=["streams"],
+)
+def list_streams(request: Request) -> List[StreamInfoSchema]:
+    """List only currently connected and active camera streams."""
+    manager = _get_manager(request)
+    return manager.list_streams()
+
+
+@router.post(
+    "/api/v1/streams/scan",
+    response_model=ScanCamerasResponse,
+    tags=["streams"],
+)
+def scan_streams(request: Request) -> ScanCamerasResponse:
+    """Probe connected USB/UVC cameras and return updated active stream list."""
+    manager = _get_manager(request)
+    streams = manager.scan_and_sync_usb_cameras()
+    return ScanCamerasResponse(connected_count=len(streams), streams=streams)
+
+
+@router.post(
+    "/api/v1/streams/connect",
+    response_model=StreamInfoSchema,
+    tags=["streams"],
+)
+def connect_stream(
+    payload: ConnectStreamRequest,
+    request: Request,
+) -> StreamInfoSchema:
+    """Connect a USB index, RTSP URL, HTTP phone stream, or local video file."""
+    manager = _get_manager(request)
+    info = manager.connect_stream(source=payload.source, name=payload.name)
+    if info is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot open camera/video source: {payload.source}",
+        )
+    return info
+
+
+@router.delete(
+    "/api/v1/streams/{stream_id}",
+    tags=["streams"],
+)
+def disconnect_stream(stream_id: str, request: Request) -> dict[str, str]:
+    """Disconnect and remove an active camera stream."""
+    manager = _get_manager(request)
+    if not manager.disconnect_stream(stream_id):
+        raise HTTPException(status_code=404, detail=f"Stream {stream_id} not found")
+    return {"stream_id": stream_id, "status": "disconnected"}
+
+
+@router.get("/api/v1/streams/{stream_id}/video", tags=["streams"])
+async def stream_video_mjpeg(stream_id: str, request: Request) -> StreamingResponse:
+    """Serve live annotated MJPEG video frames for a connected stream."""
+    manager = _get_manager(request)
+    if stream_id not in manager.workers:
+        raise HTTPException(status_code=404, detail=f"Stream {stream_id} not found")
+
+    async def _mjpeg_generator() -> AsyncIterator[bytes]:
+        while stream_id in manager.workers:
+            jpeg = manager.get_stream_frame(stream_id)
+            if jpeg is not None:
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                    + jpeg
+                    + b"\r\n"
+                )
+            await asyncio.sleep(0.08)
+
+    return StreamingResponse(
+        _mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
 
 

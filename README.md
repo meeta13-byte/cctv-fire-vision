@@ -133,6 +133,7 @@ cctv-fire-vision/
 ├── shared/
 │   ├── configs/config.yaml   # Single source of truth for settings
 │   └── contracts/openapi.json
+├── data/                     # Raw, processed, cached features & manifests
 ├── tests/                    # pytest suite
 ├── docs/                     # Design, data, pipeline, and output docs
 ├── Dockerfile                # CUDA runtime image

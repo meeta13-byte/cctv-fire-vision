@@ -11,6 +11,8 @@ Every stage in `model/` and `backend/` produces a strictly typed output that fee
 
 ### 1.1 Stage-by-Stage Tensor & Data Shapes
 
+> **Supported Video Sources:** OpenCV (`cv2.VideoCapture`) accepts recorded `.mp4` files, **RTSP** IP CCTV streams (`rtsp://...`), local/USB webcams (`0`, or `1` via Iriun/DroidCam for Android USB), and **HTTP** phone camera streams (`http://<phone-ip>:8080/video`).
+
 | Stage | Module | Input Shape / Type | Output Shape / Type | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Frame Sampling** | `model/data/frame_extractor.py` | Video stream (`2–3 FPS`) | `ExtractedFrame` + RGB `(640, 640, 3)` | `sample_fps: 2.0`, `image_size: [640, 640]` |

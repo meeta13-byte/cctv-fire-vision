@@ -17,8 +17,14 @@ def create_app(config_path: Path = Path("shared/configs/config.yaml")) -> FastAP
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        application.state.stream_manager = StreamManager(config_path=config_path)
-        yield
+        """Initialize StreamManager (and probe USB cameras) on startup; stop on exit."""
+        manager = StreamManager(config_path=config_path)
+        manager.scan_and_sync_usb_cameras()
+        application.state.stream_manager = manager
+        try:
+            yield
+        finally:
+            manager.shutdown()
 
     application = FastAPI(
         title="cctv-fire-vision API",

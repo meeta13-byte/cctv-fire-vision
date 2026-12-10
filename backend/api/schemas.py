@@ -47,6 +47,7 @@ class DecisionSchema(BaseModel):
     window_hits: int = Field(ge=0)
     window_size: int = Field(ge=1)
     cooldown_remaining: int = Field(ge=0)
+    alarm_duration_sec: int = Field(ge=1)
     reason: str
 
 
@@ -89,6 +90,7 @@ class AlertEventSchema(BaseModel):
     state: AlertState
     active_class: Optional[str]
     confidence: float = Field(ge=0.0, le=1.0)
+    alarm_duration_sec: int = Field(ge=1)
     reason: str
 
 
@@ -121,3 +123,38 @@ class ResetStreamResponse(BaseModel):
     stream_id: str
     status: Literal["reset"]
     state: AlertState
+
+
+class StreamInfoSchema(BaseModel):
+    """Live metadata and current gate state for an actively connected camera."""
+
+    stream_id: str
+    name: str
+    source: str
+    source_type: Literal["usb", "ip"]
+    status: Literal["LIVE", "OFFLINE"]
+    state: AlertState
+    alert_active: bool
+    active_class: Optional[str] = None
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    window_hits: int = Field(default=0, ge=0)
+    window_size: int = Field(default=5, ge=1)
+    alarm_duration_sec: int = Field(default=5, ge=1)
+    fps: float = Field(default=2.0, ge=0.0)
+    inference_latency_ms: float = Field(default=0.0, ge=0.0)
+    last_event: Optional[str] = None
+    video_url: str
+
+
+class ConnectStreamRequest(BaseModel):
+    """Request payload to connect a USB index, RTSP URL, HTTP stream, or video file."""
+
+    source: str = Field(min_length=1, max_length=512)
+    name: Optional[str] = Field(default=None, max_length=128)
+
+
+class ScanCamerasResponse(BaseModel):
+    """Result of probing connected USB/IP cameras."""
+
+    connected_count: int = Field(ge=0)
+    streams: List[StreamInfoSchema]
